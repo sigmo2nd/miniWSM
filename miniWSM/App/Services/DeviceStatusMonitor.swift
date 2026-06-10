@@ -28,12 +28,20 @@ class DeviceStatusMonitor: ObservableObject {
     // 마이크 상태 캐시
     private var lastKnownMicStates: [MicStatus] = []
     
+    // 충전기에서 방금 제거된 마이크 추적 (마이크ID: 제거시간)
+    private var recentlyRemovedFromCharger: [Int: Date] = [:]
+    private let removalGracePeriod: TimeInterval = 30.0 // 30초 유예기간
+    
     // 중복 로그 방지용
     private var loggedBayIds = Set<Int>()
     private var loggedMicIds = Set<Int>()
     
     // 현재 사이클 ID 추적 (중복 완료 방지)
     private var currentCycleId = 0
+
+    // 워치독: 마지막 사이클 시작 시간 (행 감지용)
+    private var lastCycleStartTime: Date?
+    private let cycleWatchdogTimeout: TimeInterval = 30.0
     
     // MARK: - 초기화
     
@@ -108,9 +116,19 @@ class DeviceStatusMonitor: ObservableObject {
         
         Timer.publish(every: actualInterval, on: .main, in: .common)
             .autoconnect()
-            .filter { [weak self] _ in !(self?.isUpdating ?? true) }
             .sink { [weak self] _ in
-                self?.startNewCycle()
+                guard let self = self else { return }
+
+                // 워치독: isUpdating이 30초 이상 유지되면 강제 리셋
+                if self.isUpdating, let startTime = self.lastCycleStartTime,
+                   Date().timeIntervalSince(startTime) > self.cycleWatchdogTimeout {
+                    SSCLogger.log("워치독: 사이클이 \(Int(self.cycleWatchdogTimeout))초 이상 멈춤 — isUpdating 강제 리셋", category: .warning)
+                    self.isUpdating = false
+                    self.lastCycleStartTime = nil
+                }
+
+                guard !self.isUpdating else { return }
+                self.startNewCycle()
             }
             .store(in: &cancellables)
     }
@@ -119,8 +137,10 @@ class DeviceStatusMonitor: ObservableObject {
     func stopMonitoring() {
         SSCLogger.log("모니터링 중지", category: .info)
         
-        // 업데이트 중단
+        // 업데이트 중단 (강제 리셋)
         isUpdating = false
+        lastCycleStartTime = nil
+        currentCycleId = -1  // 진행 중인 사이클 무효화
         
         // 구독 취소
         cancellables.forEach { $0.cancel() }
@@ -157,6 +177,7 @@ class DeviceStatusMonitor: ObservableObject {
         isUpdating = true
         cycleCount += 1
         currentCycleId = cycleCount // 현재 사이클 ID 저장
+        lastCycleStartTime = Date()
         
         // 새 사이클 시작시 로그 추적 초기화
         loggedBayIds.removeAll()
@@ -216,6 +237,7 @@ class DeviceStatusMonitor: ObservableObject {
             
             // 사이클 종료
             self.isUpdating = false
+            self.lastCycleStartTime = nil
         }
     }
     
@@ -251,10 +273,21 @@ class DeviceStatusMonitor: ObservableObject {
             }
         }
         
+        // 타임아웃 안전장치 (10초)
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self = self, cycleId == self.currentCycleId else { return }
+            SSCLogger.log("충전기 베이 업데이트 타임아웃 (10초) — 다음 단계로 진행", category: .warning)
+            self.updateMicStatuses()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timeoutWork)
+
         // 모든 충전기 확인 완료 후 처리
         dispatchGroup.notify(queue: .main) { [weak self] in
+            // 타임아웃 취소 (정상 완료)
+            timeoutWork.cancel()
+
             guard let self = self, cycleId == self.currentCycleId else { return }
-            
+
             // 베이 상태 업데이트
             if !allBayStatuses.isEmpty {
                 // 모든 충전기의 베이 정보 병합
@@ -263,10 +296,13 @@ class DeviceStatusMonitor: ObservableObject {
                     mergedBayStatuses.append(contentsOf: bayArray)
                 }
                 self.chargingBayStatuses = mergedBayStatuses
-                
+
+                // 감지된 시리얼 캐시 업데이트
+                DeviceManager.shared.updateDetectedSerials(bays: mergedBayStatuses)
+
                 // 임시 배열 정리
                 allBayStatuses.removeAll()
-                
+
                 // 중복되지 않은 베이만 로그 출력
                 for (index, bay) in mergedBayStatuses.enumerated() {
                     if bay.hasDevice && !self.loggedBayIds.contains(index) {
@@ -280,7 +316,7 @@ class DeviceStatusMonitor: ObservableObject {
                     }
                 }
             }
-            
+
             // 수신기 확인 진행
             self.updateMicStatuses()
         }
@@ -311,24 +347,33 @@ class DeviceStatusMonitor: ObservableObject {
             // 마이크 1 (rx1) 확인
             let dispatchGroupMic = DispatchGroup()
             
+            // 채널-시리얼 매핑 조회
+            let channelMappings = DeviceManager.shared.getChannelMappings(receiverIP: client.deviceInfo.ipAddress)
+
             // 마이크 1 상태 확인 - DeviceClient의 queryMicStatus 메서드 사용
             dispatchGroupMic.enter()
             client.queryMicStatus(channel: 1) { status in
-                if let status = status {
+                if var status = status {
+                    status.serial = channelMappings[1]
                     micStatuses.append(status)
                 } else {
-                    micStatuses.append(MicStatus.empty(id: 0))
+                    var empty = MicStatus.empty(id: 0)
+                    empty.serial = channelMappings[1]
+                    micStatuses.append(empty)
                 }
                 dispatchGroupMic.leave()
             }
-            
+
             // 마이크 2 (rx2) 확인 - DeviceClient의 queryMicStatus 메서드 사용
             dispatchGroupMic.enter()
             client.queryMicStatus(channel: 2) { status in
-                if let status = status {
+                if var status = status {
+                    status.serial = channelMappings[2]
                     micStatuses.append(status)
                 } else {
-                    micStatuses.append(MicStatus.empty(id: 1))
+                    var empty = MicStatus.empty(id: 1)
+                    empty.serial = channelMappings[2]
+                    micStatuses.append(empty)
                 }
                 dispatchGroupMic.leave()
             }
@@ -345,8 +390,19 @@ class DeviceStatusMonitor: ObservableObject {
             }
         }
         
+        // 타임아웃 안전장치 (10초)
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self = self, cycleId == self.currentCycleId else { return }
+            SSCLogger.log("수신기 마이크 업데이트 타임아웃 (10초) — 사이클 강제 완료", category: .warning)
+            self.finishCycle(false)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timeoutWork)
+
         // 모든 수신기 확인 완료 후 처리
         dispatchGroup.notify(queue: .main) { [weak self] in
+            // 타임아웃 취소 (정상 완료)
+            timeoutWork.cancel()
+
             guard let self = self, cycleId == self.currentCycleId else { return }
             
             // 마이크 상태 처리
@@ -419,19 +475,29 @@ class DeviceStatusMonitor: ObservableObject {
                 continue
             }
             
-            // 1. 먼저 충전기에서 마이크 확인
+            // 1. 먼저 충전기에서 마이크 확인 (시리얼 기반 → 인덱스 폴백)
             var foundInCharger = false
-            
+            let micSerial = finalStatuses[currentMicIndex].serial
+                ?? newStatuses.first(where: { $0.id == micId })?.serial
+
             // 충전 베이 확인
             for bay in chargingBays {
-                if bay.hasDevice && bay.id == micId {
+                guard bay.hasDevice else { continue }
+
+                // 시리얼 매칭: mic.serial과 bay.serial이 모두 존재하면 비교
+                let serialMatch = micSerial != nil && bay.serial != nil && micSerial == bay.serial
+                // 인덱스 폴백: 시리얼 매핑이 없으면 기존 bay.id == micId 방식
+                let indexFallback = micSerial == nil && bay.id == micId
+
+                if serialMatch || indexFallback {
                     // 충전기에 마이크가 있으면 충전 중 상태로 설정
                     var micStatus = finalStatuses[currentMicIndex]
                     micStatus.state = .charging
                     micStatus.batteryPercentage = bay.batteryPercentage
                     micStatus.name = "마이크 \(micId+1)"
+                    micStatus.serial = micSerial ?? micStatus.serial
                     micStatus.sourceDevice = bay.sourceDevice
-                    
+
                     // 마이크 상태 업데이트
                     finalStatuses[currentMicIndex] = micStatus
                     foundInCharger = true
@@ -459,20 +525,62 @@ class DeviceStatusMonitor: ObservableObject {
                     }
                 }
                 
+                // 충전기에서 제거된 기록이 있으면 삭제 (수신기에 연결됨)
+                self.recentlyRemovedFromCharger.removeValue(forKey: micId)
+                
                 finalStatuses[currentMicIndex] = micStatus
             } else {
                 // 3. 어디에서도 마이크를 찾지 못한 경우
-                // 이전에 알려진 상태가 있으면 배터리 정보 유지하며 disconnected 상태로 변경
                 let previousMic = self.lastKnownMicStates.first { $0.id == micId }
-                if let previous = previousMic, previous.batteryPercentage > 0 {
-                    var micStatus = previous
-                    micStatus.state = .disconnected
+                
+                // 충전기에서 방금 제거되었는지 확인
+                let wasRecentlyInCharger = previousMic?.state == .charging
+                
+                if wasRecentlyInCharger {
+                    // 충전기에서 방금 제거된 경우 - "계산중" 상태로 표시
+                    self.recentlyRemovedFromCharger[micId] = Date()
+                    
+                    var micStatus = previousMic ?? MicStatus.empty(id: micId)
+                    micStatus.state = .active // active 상태로 설정
+                    micStatus.batteryRuntime = 0 // 0으로 설정하여 "계산중" 표시
                     micStatus.signalStrength = 0
-                    micStatus.batteryRuntime = 0
+                    // batteryPercentage는 이전 값 유지
                     finalStatuses[currentMicIndex] = micStatus
+                } else if let removalDate = self.recentlyRemovedFromCharger[micId] {
+                    // 유예기간 내에 있는지 확인
+                    if Date().timeIntervalSince(removalDate) < self.removalGracePeriod {
+                        // 아직 유예기간 내 - "계산중" 상태 유지
+                        var micStatus = previousMic ?? MicStatus.empty(id: micId)
+                        micStatus.state = .active
+                        micStatus.batteryRuntime = 0
+                        micStatus.signalStrength = 0
+                        // batteryPercentage는 이전 값 유지
+                        finalStatuses[currentMicIndex] = micStatus
+                    } else {
+                        // 유예기간 종료 - disconnected로 전환
+                        self.recentlyRemovedFromCharger.removeValue(forKey: micId)
+                        
+                        if let previous = previousMic, previous.batteryPercentage > 0 {
+                            var micStatus = previous
+                            micStatus.state = .disconnected
+                            micStatus.signalStrength = 0
+                            micStatus.batteryRuntime = 0
+                            finalStatuses[currentMicIndex] = micStatus
+                        } else {
+                            finalStatuses[currentMicIndex] = MicStatus.empty(id: micId)
+                        }
+                    }
                 } else {
-                    // 이전 상태도 없으면 완전히 빈 상태로 설정
-                    finalStatuses[currentMicIndex] = MicStatus.empty(id: micId)
+                    // 일반적인 연결 해제
+                    if let previous = previousMic, previous.batteryPercentage > 0 {
+                        var micStatus = previous
+                        micStatus.state = .disconnected
+                        micStatus.signalStrength = 0
+                        micStatus.batteryRuntime = 0
+                        finalStatuses[currentMicIndex] = micStatus
+                    } else {
+                        finalStatuses[currentMicIndex] = MicStatus.empty(id: micId)
+                    }
                 }
             }
         }

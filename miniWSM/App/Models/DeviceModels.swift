@@ -61,7 +61,8 @@ struct DeviceInfo: Codable, Hashable, Identifiable {
     var lastSeen: Date
     var isEnabled: Bool = true
     var customName: String = "" // 사용자 지정 이름
-    
+    var channelSerialMap: [Int: String] = [:] // 채널→송신기 시리얼 매핑 (수신기 전용)
+
     // 장치 타입 변환 헬퍼
     var deviceType: DeviceType {
         get {
@@ -77,8 +78,31 @@ struct DeviceInfo: Codable, Hashable, Identifiable {
         return customName.isEmpty ? name : customName
     }
     
+    // Memberwise init (커스텀 init(from:) 추가 시 자동 생성 안됨)
+    init(name: String, ipAddress: String, type: String, lastSeen: Date, isEnabled: Bool = true, customName: String = "", channelSerialMap: [Int: String] = [:]) {
+        self.name = name
+        self.ipAddress = ipAddress
+        self.type = type
+        self.lastSeen = lastSeen
+        self.isEnabled = isEnabled
+        self.customName = customName
+        self.channelSerialMap = channelSerialMap
+    }
+
     // JSON 인코딩/디코딩을 위한 CodingKeys
     enum CodingKeys: String, CodingKey {
-        case name, ipAddress, type, lastSeen, isEnabled, customName
+        case name, ipAddress, type, lastSeen, isEnabled, customName, channelSerialMap
+    }
+
+    // 기존 UserDefaults 데이터 호환을 위한 커스텀 디코딩
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        ipAddress = try container.decode(String.self, forKey: .ipAddress)
+        type = try container.decode(String.self, forKey: .type)
+        lastSeen = try container.decode(Date.self, forKey: .lastSeen)
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        customName = try container.decodeIfPresent(String.self, forKey: .customName) ?? ""
+        channelSerialMap = try container.decodeIfPresent([Int: String].self, forKey: .channelSerialMap) ?? [:]
     }
 }

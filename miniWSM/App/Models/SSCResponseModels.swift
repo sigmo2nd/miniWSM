@@ -241,29 +241,38 @@ struct BaysInfo: Codable {
     let bat_health: [Int]?
     let bat_gauge: [Int]?
     let bat_cycles: [Int]?
-    
+    let serial: [String]?
+
     // 기존 ChargingBayStatus 배열로 변환
     func toChargingBayStatuses(sourceDevice: DeviceInfo) -> [ChargingBayStatus] {
         var result: [ChargingBayStatus] = []
         
         // 필요한 데이터 갯수 확인
-        let count = max(
-            device_type?.count ?? 0,
-            bat_gauge?.count ?? 0,
-            bat_health?.count ?? 0,
-            bat_timetofull?.count ?? 0,
-            bat_cycles?.count ?? 0
-        )
-        
+        let dtCount = device_type?.count ?? 0
+        let bgCount = bat_gauge?.count ?? 0
+        let bhCount = bat_health?.count ?? 0
+        let btCount = bat_timetofull?.count ?? 0
+        let bcCount = bat_cycles?.count ?? 0
+        let srCount = serial?.count ?? 0
+        let count = max(dtCount, max(bgCount, max(bhCount, max(btCount, max(bcCount, srCount)))))
+
         // 각 베이에 대한 상태 생성
         for i in 0..<count {
+            let bayDeviceType: String = dtCount > i ? device_type![i] : "NONE"
+            let bayGauge: Int = bgCount > i ? bat_gauge![i] : 0
+            let bayHealth: Int = bhCount > i ? bat_health![i] : 0
+            let bayTimeToFull: Int = btCount > i ? bat_timetofull![i] : 0
+            let bayCycles: Int = bcCount > i ? bat_cycles![i] : 0
+            let baySerial: String? = srCount > i ? serial![i] : nil
+
             let bay = ChargingBayStatus(
                 id: i,
-                deviceType: device_type?.count ?? 0 > i ? device_type![i] : "NONE",
-                batteryPercentage: bat_gauge?.count ?? 0 > i ? bat_gauge![i] : 0,
-                batteryHealth: bat_health?.count ?? 0 > i ? bat_health![i] : 0,
-                timeToFull: bat_timetofull?.count ?? 0 > i ? bat_timetofull![i] : 0,
-                batteryCycles: bat_cycles?.count ?? 0 > i ? bat_cycles![i] : 0,
+                deviceType: bayDeviceType,
+                batteryPercentage: bayGauge,
+                batteryHealth: bayHealth,
+                timeToFull: bayTimeToFull,
+                batteryCycles: bayCycles,
+                serial: baySerial,
                 sourceDevice: sourceDevice
             )
             result.append(bay)

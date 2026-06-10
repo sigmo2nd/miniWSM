@@ -51,6 +51,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         // 모니터링 시작
         deviceStatusMonitor?.startMonitoring()
+
+        // 디스플레이 idle watcher (활성화 상태일 때만)
+        if IdleDisplaySleeper.shared.isEnabled {
+            IdleDisplaySleeper.shared.start()
+        }
+
+        // UAD Console TCP 자동 연결 + input 디스커버리 + 채널 모니터링
+        UADConsoleClient.shared.connect()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            // 1) 모든 device의 input 디스커버리 → UADConfigStore 머지
+            UADInputDiscovery.shared.discoverAll(deviceIds: [0, 1])
+            // 2) 사용자가 모니터링 표시한 채널들 send 디스커버리 + subscribe
+            //    (config 머지 후 추가 1초 여유)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                UADChannelMuter.shared.startMonitoring()
+                // 3) 모니터 mute 상태 추적 시작 (자동 피드백방지 트리거)
+                UADMonitorWatcher.shared.start()
+                // 4) Tempo bridge — 활성화 상태일 때만
+                if UADTempoBridge.shared.isEnabled {
+                    UADTempoBridge.shared.start()
+                }
+            }
+        }
+        
+        #if DEBUG
+        // 디버그 모드에서 스레드 모니터링 시작
+        ThreadMonitor.shared.startMonitoring()
+        #endif
         
         // 설정 변경 구독
         setupSettingsSubscriptions()
@@ -148,6 +176,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         // 앱 종료 시 정리
         deviceStatusMonitor?.stopMonitoring()
+        IdleDisplaySleeper.shared.stop()
+        UADConsoleClient.shared.disconnect()
+        UADTempoBridge.shared.stop()
+        
+        #if DEBUG
+        // 스레드 모니터링 중지
+        ThreadMonitor.shared.stopMonitoring()
+        #endif
         
         // 시뮬레이션 타이머 정리
         statusBarController?.stopBatterySimulation()

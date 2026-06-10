@@ -21,7 +21,7 @@ private enum NetworkConstants {
 // MARK: - SSC 클라이언트
 class SSCClient {
     // 모든 인스턴스가 공유하는 큐 (스레드 생성 방지)
-    private static let sharedQueue = DispatchQueue(label: "com.ewdx.udpqueue", attributes: .concurrent)
+    private static let sharedQueue = DispatchQueue(label: "com.ewdx.udpqueue")
     
     private var _connection: NWConnection?
     public let deviceIP: String
@@ -273,39 +273,59 @@ class SSCClient {
     }
     
     private func receiveResponse(connection: NWConnection, requestId: String, completion: @escaping (Data?, Error?) -> Void) {
-        // 응답 타임아웃을 위한 작업 생성
-        let workItem = DispatchWorkItem {
-            SSCLogger.log("응답 타임아웃 발생", category: .error)
-            completion(nil, NSError(domain: "SSCClient", code: 5, userInfo: [NSLocalizedDescriptionKey: "응답 타임아웃"]))
+        // completion이 정확히 한 번만 호출되도록 보장하는 플래그
+        var hasCompleted = false
+        let completionLock = NSLock()
+
+        // 안전한 completion 래퍼: 먼저 호출한 쪽만 실행
+        let safeCompletion: (Data?, Error?) -> Void = { data, error in
+            completionLock.lock()
+            let alreadyCompleted = hasCompleted
+            hasCompleted = true
+            completionLock.unlock()
+
+            guard !alreadyCompleted else { return }
+            completion(data, error)
         }
-        
-        // 타임아웃 설정 (1초 후 실행) - UDP 큐에서 실행
-        queue.asyncAfter(deadline: .now() + 1.0, execute: workItem)
-        
+
+        // 타임아웃 타이머 - 메인 큐에서 실행하여 스레드 생성 방지
+        let timeoutTimer = DispatchSource.makeTimerSource(queue: .main)
+        timeoutTimer.schedule(deadline: .now() + 1.0)
+
+        // weak self로 순환 참조 방지
+        timeoutTimer.setEventHandler { [weak self, weak timeoutTimer] in
+            SSCLogger.log("응답 타임아웃 발생", category: .error)
+            self?.queue.async {
+                safeCompletion(nil, NSError(domain: "SSCClient", code: 5, userInfo: [NSLocalizedDescriptionKey: "응답 타임아웃"]))
+            }
+            timeoutTimer?.cancel()
+        }
+        timeoutTimer.resume()
+
         connection.receiveMessage { [weak self] data, _, isComplete, error in
-            // 타임아웃 작업 취소
-            workItem.cancel()
-            
+            // 타이머 취소
+            timeoutTimer.cancel()
+
             // 동일한 큐에서 completion 호출을 보장
             self?.queue.async {
                 if let error = error {
                     SSCLogger.logNetworkResponse(requestId, response: "오류", error: error)
-                    completion(nil, error)
+                    safeCompletion(nil, error)
                     return
                 }
-                
+
                 if let data = data, !data.isEmpty {
                     // 응답 성공
                     let responseStr = String(data: data, encoding: .utf8) ?? "디코딩 실패"
                     SSCLogger.logNetworkResponse(requestId, response: responseStr)
-                    completion(data, nil)
+                    safeCompletion(data, nil)
                 } else if isComplete {
                     // 빈 응답도 성공으로 처리 (일부 명령은 응답이 없을 수 있음)
                     SSCLogger.logNetworkResponse(requestId, response: "빈 응답")
-                    completion(nil, nil)
+                    safeCompletion(nil, nil)
                 } else {
                     SSCLogger.log("수신 실패: 알 수 없는 오류", category: .error)
-                    completion(nil, NSError(domain: "SSCClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "알 수 없는 오류"]))
+                    safeCompletion(nil, NSError(domain: "SSCClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "알 수 없는 오류"]))
                 }
             }
         }
@@ -388,11 +408,35 @@ class DeviceScanner {
         SSCLogger.log("모든 스캔 클라이언트 연결 해제됨", category: .network)
     }
     
+    // 클라이언트 목록에서 IP로 제거
+    private func removeClient(ip: String) {
+        clientsLock.lock()
+        if let index = activeClients.firstIndex(where: { $0.deviceIP == ip }) {
+            activeClients.remove(at: index)
+        }
+        clientsLock.unlock()
+    }
+
     // 네트워크 범위에서 장치 스캔
+    // 스캔 결과를 안전하게 수집하기 위한 스레드 안전 컨테이너
+    private class ScanResults {
+        private let lock = NSLock()
+        private var devices: [DeviceInfo] = []
+        func append(_ device: DeviceInfo) {
+            lock.lock()
+            devices.append(device)
+            lock.unlock()
+        }
+        var all: [DeviceInfo] {
+            lock.lock()
+            defer { lock.unlock() }
+            return devices
+        }
+    }
+
     func scanNetwork(baseIP: String, completion: @escaping ([DeviceInfo]) -> Void) {
         let dispatchGroup = DispatchGroup()
-        var foundDevices: [DeviceInfo] = []
-        let lock = NSLock() // 여러 스레드에서 동시에 foundDevices 배열 수정 방지
+        let foundDevices = ScanResults()
         
         // 상태 초기화
         isCancelled = false
@@ -457,109 +501,60 @@ class DeviceScanner {
             client.connect()
             
             // 장치 조회 지연 시간 후 시도
-            DispatchQueue.main.asyncAfter(deadline: .now() + NetworkConstants.deviceCheckDelay) { [weak self] in
+            let delayWork = DispatchWorkItem { [weak self] in
                 // 이미 타임아웃 되었거나 취소된 경우
                 if operation.isTimedOut || (self?.isCancelled ?? false) {
-                    // 클라이언트 목록에서 제거
-                    self?.clientsLock.lock()
-                    if let index = self?.activeClients.firstIndex(where: { $0.deviceIP == ip }) {
-                        self?.activeClients.remove(at: index)
-                    }
-                    self?.clientsLock.unlock()
-                    
+                    self?.removeClient(ip: ip)
                     client.disconnect()
-                    
-                    // 이미 타임아웃으로 dispatchGroup.leave()가 호출되었을 수 있으므로 체크
                     if !operation.isTimedOut {
                         dispatchGroup.leave()
                     }
                     return
                 }
-                
+
                 client.sendRawMessage(testMessage) { [weak self] data, error in
                     guard let self = self else {
                         client.disconnect()
-                        
-                        // 이미 타임아웃으로 dispatchGroup.leave()가 호출되었을 수 있으므로 체크
                         if !operation.isTimedOut {
                             dispatchGroup.leave()
                         }
                         return
                     }
-                    
+
                     // 취소 확인
                     if self.isCancelled {
-                        // 클라이언트 목록에서 제거
-                        self.clientsLock.lock()
-                        if let index = self.activeClients.firstIndex(where: { $0.deviceIP == ip }) {
-                            self.activeClients.remove(at: index)
-                        }
-                        self.clientsLock.unlock()
-                        
+                        self.removeClient(ip: ip)
                         client.disconnect()
-                        
-                        // 이미 타임아웃으로 dispatchGroup.leave()가 호출되었을 수 있으므로 체크
                         if !operation.isTimedOut {
                             dispatchGroup.leave()
                         }
                         return
                     }
-                    
+
                     // 응답 처리
-                    if let data = data, error == nil {
-                        // JSON 파싱하여 장치 정보 추출
-                        if let deviceName = SSCResponseParser.parseDeviceName(from: data) {
-                            // 장치 타입 결정 - 보다 많은 패턴 추가
-                            var deviceType: DeviceType = .receiver
-                            
-                            if deviceName.contains("CHG") {
-                                deviceType = .charger
-                                SSCLogger.log("충전기 발견: \(deviceName) at \(ip)", category: .device)
-                            } else if deviceName.contains("EW-DX") ||
-                                     deviceName.contains("EWDX") ||
-                                     deviceName.contains("EM") {
-                                deviceType = .receiver
-                                SSCLogger.log("수신기 발견: \(deviceName) at \(ip)", category: .device)
-                            } else {
-                                SSCLogger.log("알 수 없는 장치 발견: \(deviceName) at \(ip)", category: .device)
-                            }
-                            
-                            // 취소 안된 경우에만 장치 추가
-                            if !self.isCancelled {
-                                // 발견된 장치 추가 (스레드 안전하게)
-                                let deviceInfo = DeviceInfo(
-                                    name: deviceName,
-                                    ipAddress: ip,
-                                    type: deviceType.rawValue,
-                                    lastSeen: Date()
-                                )
-                                
-                                lock.lock()
-                                foundDevices.append(deviceInfo)
-                                lock.unlock()
-                                
-                                SSCLogger.log("장치 발견: \(deviceName) (\(ip)) - 타입: \(deviceType.description)", category: .success)
-                            }
+                    if let data = data, error == nil,
+                       let deviceName = SSCResponseParser.parseDeviceName(from: data) {
+                        let deviceType: DeviceType = deviceName.contains("CHG") ? .charger : .receiver
+                        SSCLogger.log("장치 발견: \(deviceName) at \(ip) - \(deviceType.description)", category: .device)
+                        if !self.isCancelled {
+                            let info = DeviceInfo(name: deviceName, ipAddress: ip, type: deviceType.rawValue, lastSeen: Date())
+                            foundDevices.append(info)
                         }
                     }
-                    
+
                     // 클라이언트 목록에서 제거
-                    self.clientsLock.lock()
-                    if let index = self.activeClients.firstIndex(where: { $0.deviceIP == ip }) {
-                        self.activeClients.remove(at: index)
-                    }
-                    self.clientsLock.unlock()
-                    
+                    self.removeClient(ip: ip)
+
                     // 처리 완료
                     operation.isCompleted = true
                     client.disconnect()
-                    
-                    // 이미 타임아웃으로 dispatchGroup.leave()가 호출되었을 수 있으므로 체크
+
                     if !operation.isTimedOut {
                         dispatchGroup.leave()
                     }
                 }
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + NetworkConstants.deviceCheckDelay, execute: delayWork)
         }
         
         // 모든 스캔 완료 후 결과 반환
@@ -573,15 +568,16 @@ class DeviceScanner {
                 return
             }
             
-            SSCLogger.log("스캔 완료. 발견된 장치: \(foundDevices.count)개", category: .success)
-            
+            let results = foundDevices.all
+            SSCLogger.log("스캔 완료. 발견된 장치: \(results.count)개", category: .success)
+
             // 활성 클라이언트 목록 정리
             self.clientsLock.lock()
             self.activeClients.forEach { $0.disconnect() }
             self.activeClients.removeAll()
             self.clientsLock.unlock()
-            
-            completion(foundDevices)
+
+            completion(results)
         }
     }
     

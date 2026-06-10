@@ -19,7 +19,10 @@ class DeviceManager {
     }
     
     private var knownDevices: [String: DeviceInfo] = [:]
-    
+
+    // 충전기 bay에서 감지된 시리얼 캐시 (serial → deviceType)
+    private(set) var detectedSerials: [String: String] = [:]
+
     private init() {
         // UserDefaults에서 저장된 장치 정보 로드
         loadDevices()
@@ -222,5 +225,58 @@ extension DeviceManager {
             // 설정 변경 알림 발송
             NotificationCenter.default.post(name: NSNotification.Name("SettingsChanged"), object: nil)
         }
+    }
+}
+
+// MARK: - 채널-시리얼 매핑 관리
+extension DeviceManager {
+
+    /// 채널-시리얼 매핑 설정 (수신기 IP, 채널번호, 시리얼)
+    func setChannelSerialMapping(receiverIP: String, channel: Int, serial: String) {
+        guard var device = knownDevices[receiverIP] else { return }
+        device.channelSerialMap[channel] = serial
+        knownDevices[receiverIP] = device
+        saveDevices()
+        SSCLogger.log("매핑 설정: \(device.name) 채널 \(channel) → \(serial)", category: .info)
+    }
+
+    /// 매핑 해제
+    func removeChannelSerialMapping(receiverIP: String, channel: Int) {
+        guard var device = knownDevices[receiverIP] else { return }
+        device.channelSerialMap.removeValue(forKey: channel)
+        knownDevices[receiverIP] = device
+        saveDevices()
+        SSCLogger.log("매핑 해제: \(device.name) 채널 \(channel)", category: .info)
+    }
+
+    /// 수신기의 채널 매핑 가져오기
+    func getChannelMappings(receiverIP: String) -> [Int: String] {
+        return knownDevices[receiverIP]?.channelSerialMap ?? [:]
+    }
+
+    /// 시리얼로 어떤 수신기 채널인지 역조회
+    func findChannelBySerial(_ serial: String) -> (receiverIP: String, channel: Int)? {
+        for (ip, device) in knownDevices {
+            for (channel, mappedSerial) in device.channelSerialMap {
+                if mappedSerial == serial {
+                    return (receiverIP: ip, channel: channel)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 감지된 시리얼 캐시 업데이트 (충전기 bay에서 수집)
+    func updateDetectedSerials(bays: [ChargingBayStatus]) {
+        for bay in bays where bay.hasDevice {
+            if let serial = bay.serial, !serial.isEmpty {
+                detectedSerials[serial] = bay.deviceType
+            }
+        }
+    }
+
+    /// 감지된 시리얼 캐시 초기화
+    func clearDetectedSerials() {
+        detectedSerials.removeAll()
     }
 }

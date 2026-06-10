@@ -19,6 +19,7 @@ struct MicStatus: Identifiable, Codable {
     var batteryRuntime: Int
     var warning: Bool
     var state: MicStateType = .disconnected
+    var serial: String? = nil // 매핑된 송신기 시리얼
     var sourceDevice: DeviceInfo? = nil // 이 마이크 정보의 출처 장치
     
     var signalImage: String {
@@ -40,6 +41,7 @@ struct MicStatus: Identifiable, Codable {
         status.batteryRuntime = 0
         status.warning = false
         status.state = .disconnected
+        status.serial = nil
         status.sourceDevice = nil
         return status
     }
@@ -53,7 +55,7 @@ struct MicStatus: Identifiable, Codable {
     
     // Codable 구현
     enum CodingKeys: String, CodingKey {
-        case id, name, batteryPercentage, signalStrength, batteryRuntime, warning, state, sourceDevice
+        case id, name, batteryPercentage, signalStrength, batteryRuntime, warning, state, serial, sourceDevice
     }
     
     // Default initializer
@@ -65,10 +67,11 @@ struct MicStatus: Identifiable, Codable {
         self.batteryRuntime = 0
         self.warning = false
         self.state = .disconnected
+        self.serial = nil
         self.sourceDevice = nil
     }
     
-    init(id: Int, name: String, batteryPercentage: Int, signalStrength: Int, batteryRuntime: Int, warning: Bool, state: MicStateType = .disconnected, sourceDevice: DeviceInfo? = nil) {
+    init(id: Int, name: String, batteryPercentage: Int, signalStrength: Int, batteryRuntime: Int, warning: Bool, state: MicStateType = .disconnected, serial: String? = nil, sourceDevice: DeviceInfo? = nil) {
         self.id = id
         self.name = name
         self.batteryPercentage = batteryPercentage
@@ -76,6 +79,7 @@ struct MicStatus: Identifiable, Codable {
         self.batteryRuntime = batteryRuntime
         self.warning = warning
         self.state = state
+        self.serial = serial
         self.sourceDevice = sourceDevice
     }
     
@@ -88,6 +92,7 @@ struct MicStatus: Identifiable, Codable {
         batteryRuntime = try container.decode(Int.self, forKey: .batteryRuntime)
         warning = try container.decode(Bool.self, forKey: .warning)
         state = try container.decode(MicStateType.self, forKey: .state)
+        serial = try container.decodeIfPresent(String.self, forKey: .serial)
         sourceDevice = try container.decodeIfPresent(DeviceInfo.self, forKey: .sourceDevice)
     }
     
@@ -100,6 +105,7 @@ struct MicStatus: Identifiable, Codable {
         try container.encode(batteryRuntime, forKey: .batteryRuntime)
         try container.encode(warning, forKey: .warning)
         try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(serial, forKey: .serial)
         try container.encodeIfPresent(sourceDevice, forKey: .sourceDevice)
     }
 }
@@ -112,6 +118,7 @@ struct ChargingBayStatus: Identifiable, Codable {
     var batteryHealth: Int
     var timeToFull: Int  // 분 단위
     var batteryCycles: Int
+    var serial: String? = nil // 충전기 bay에서 감지된 송신기 시리얼
     var sourceDevice: DeviceInfo? = nil // 이 베이 정보의 출처 장치
     
     var batteryImage: String {
@@ -148,6 +155,6 @@ struct ChargingBayStatus: Identifiable, Codable {
     
     // Codable 구현
     enum CodingKeys: String, CodingKey {
-        case id, deviceType, batteryPercentage, batteryHealth, timeToFull, batteryCycles, sourceDevice
+        case id, deviceType, batteryPercentage, batteryHealth, timeToFull, batteryCycles, serial, sourceDevice
     }
 }

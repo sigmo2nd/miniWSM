@@ -62,8 +62,8 @@ class SSCLogger {
     /// Count of repeated messages
     private static var repeatCount = 0
     
-    /// Active network requests for progress tracking
-    private static var activeRequests: [String: String] = [:]
+    /// Active network requests for progress tracking (requestId → (address, startTime))
+    private static var activeRequests: [String: (address: String, startTime: Date)] = [:]
     
     /// 도트 애니메이션 관련 변수 추가
     private static var isProgressLine = false
@@ -116,8 +116,15 @@ class SSCLogger {
     static func logNetworkRequest(_ address: String, message: String, requestId: String) {
         logQueue.async(flags: .barrier) {
             // Store request for progress tracking
-            activeRequests[requestId] = address
-            
+            activeRequests[requestId] = (address: address, startTime: Date())
+
+            // 30초 이상 된 오래된 요청 자동 정리
+            let now = Date()
+            activeRequests = activeRequests.filter { now.timeIntervalSince($0.value.startTime) < 30.0 }
+
+            // 디버그 레벨 미만이면 진행 표시 출력 안 함 (콘솔 오염 방지)
+            guard Level.debug.shouldLog else { return }
+
             if compressNetworkMessages {
                 // 첫 번째 요청만 전체 로그 출력, 이후는 진행 표시 점만 찍음
                 if !isProgressLine {
@@ -161,7 +168,7 @@ class SSCLogger {
     static func logNetworkResponse(_ requestId: String, response: String, error: Error? = nil) {
         SSCLogger.logQueue.async(flags: .barrier) {
             // Get the original request address
-            guard let address = SSCLogger.activeRequests.removeValue(forKey: requestId) else {
+            guard let entry = SSCLogger.activeRequests.removeValue(forKey: requestId) else {
                 // If no matching request found, just log the response
                 if let error = error {
                     // Call log on main thread to avoid nested async calls
@@ -175,13 +182,8 @@ class SSCLogger {
                 }
                 return
             }
-            
-            // 오래된 요청 정리 (30초 이상 응답 없는 요청 제거)
-            if SSCLogger.activeRequests.count > 100 {
-                SSCLogger.activeRequests.removeAll()
-                SSCLogger.log("활성 요청 목록 초기화됨", category: .debug, level: .verbose)
-            }
-            
+            let address = entry.address
+
             if let error = error {
                 // 에러 시 현재 프로그레스 줄 종료
                 if SSCLogger.isProgressLine {
@@ -194,8 +196,9 @@ class SSCLogger {
                     SSCLogger.log("Failed [\(requestId.prefix(4))] \(address): \(error.localizedDescription)", category: .error, level: .warning)
                 }
             } else if SSCLogger.compressNetworkMessages {
-                // 마지막 요청 응답인 경우 점 애니메이션 줄 완료
-                if SSCLogger.activeRequests.isEmpty && SSCLogger.isProgressLine {
+                // 마지막 요청 응답인 경우 점 애니메이션 줄 완료 (debug 레벨일 때만)
+                if Level.debug.shouldLog,
+                   SSCLogger.activeRequests.isEmpty && SSCLogger.isProgressLine {
                     print(" ✓")
                     SSCLogger.isProgressLine = false
                     SSCLogger.dotCount = 0
@@ -213,16 +216,18 @@ class SSCLogger {
     static func logBatteryStatus(deviceName: String, level: Int, isCharging: Bool = false) {
         let status = isCharging ? "charging" : "discharging"
         let emoji = getBatteryEmoji(level: level, charging: isCharging)
-        SSCLogger.log("\(deviceName): \(emoji) \(level)% (\(status))", category: .battery, level: .info)
+        SSCLogger.log("\(deviceName): \(emoji) \(level)% (\(status))", category: .battery, level: .debug)
     }
-    
+
     static func logCycleStart(cycleNumber: Int) {
-        SSCLogger.log("Cycle #\(cycleNumber) started", category: .cycle, level: .info)
+        SSCLogger.log("Cycle #\(cycleNumber) started", category: .cycle, level: .debug)
     }
-    
+
     static func logCycleComplete(cycleNumber: Int, successful: Bool) {
         let category: Category = successful ? .success : .error
-        SSCLogger.log("Cycle #\(cycleNumber) completed \(successful ? "successfully" : "with errors")", category: category, level: .info)
+        // 실패는 보이게, 성공은 디버그
+        let lvl: Level = successful ? .debug : .warning
+        SSCLogger.log("Cycle #\(cycleNumber) completed \(successful ? "successfully" : "with errors")", category: category, level: lvl)
     }
     
     // MARK: - Helper Methods

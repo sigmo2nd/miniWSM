@@ -17,7 +17,10 @@ class StatusBarView: NSView {
     var micStatuses: [MicStatus] = []
     var hasWarning = false
     var hasError = false
-    
+
+    // 디스플레이 idle 카운트다운 (nil = 비활성화 → 표시 안 함)
+    var idleCountdownSeconds: Int?
+
     // 마이크별 상태 추적
     private var lastStates: [Int: MicStateType] = [:]     // 마이크 ID -> 이전 상태
     private var stateChangeTimes: [Int: Date] = [:]      // 마이크 ID -> 상태 변경 시간
@@ -35,13 +38,17 @@ class StatusBarView: NSView {
         // 배경 지우기
         NSColor.clear.set()
         dirtyRect.fill()
-        
+
+        // 왼쪽에 idle 카운트다운 섹션 그리기 (있을 때만)
+        let idleSectionWidth = drawIdleCountdownSection()
+        let baseX: CGFloat = 4 + idleSectionWidth
+
         // 마이크 상태가 있는지 확인 (최대 2개만 표시)
         let activeMics = micStatuses.prefix(2)
-        
+
         // 필요한 너비 계산
-        var requiredWidth: CGFloat = 0
-        
+        var requiredWidth: CGFloat = idleSectionWidth
+
         if activeMics.isEmpty {
             // 연결된 마이크가 없는 경우
             let noConnectionStr = hasError ? "연결 오류" : "연결 없음"
@@ -51,11 +58,11 @@ class StatusBarView: NSView {
             ]
             
             let strSize = noConnectionStr.size(withAttributes: attrs)
-            requiredWidth = strSize.width + 10 // 최소한의 패딩만 추가
-            
-            let xPos = (bounds.width - strSize.width) / 2
+            requiredWidth = idleSectionWidth + strSize.width + 10 // 최소한의 패딩만 추가
+
+            let xPos = baseX + ((bounds.width - baseX - strSize.width) / 2)
             let yPos = (bounds.height - strSize.height) / 2
-            
+
             noConnectionStr.draw(at: NSPoint(x: xPos, y: yPos), withAttributes: attrs)
         } else {
             // 마이크 상태가 있는 경우
@@ -115,10 +122,10 @@ class StatusBarView: NSView {
                     let batteryYPos = lineCenter - batteryHeight/2
                     
                     // 라벨 그리기
-                    micLabel.draw(at: NSPoint(x: 4, y: textYPos), withAttributes: attrs)
-                    
+                    micLabel.draw(at: NSPoint(x: baseX, y: textYPos), withAttributes: attrs)
+
                     // 배터리 아이콘 그리기
-                    let iconX = 4 + labelWidth + 2
+                    let iconX = baseX + labelWidth + 2
                     batteryImage.draw(at: NSPoint(x: iconX, y: batteryYPos), from: .zero, operation: .sourceOver, fraction: 1.0)
                     
                     // 상태 텍스트 위치
@@ -135,10 +142,10 @@ class StatusBarView: NSView {
                     let textYPos = yPos
                     
                     // 라벨 그리기
-                    micLabel.draw(at: NSPoint(x: 4, y: textYPos), withAttributes: attrs)
-                    
+                    micLabel.draw(at: NSPoint(x: baseX, y: textYPos), withAttributes: attrs)
+
                     // 대체 배터리 아이콘
-                    let iconX = 4 + labelWidth + 2
+                    let iconX = baseX + labelWidth + 2
                     let batteryText = mic.state == .charging ? "⚡" : "🔋"
                     batteryText.draw(at: NSPoint(x: iconX, y: textYPos), withAttributes: attrs)
                     
@@ -306,6 +313,73 @@ class StatusBarView: NSView {
         }
     }
     
+    /// 디스플레이 idle 카운트다운 업데이트 (StatusBarController에서 호출)
+    func updateIdleCountdown(_ seconds: Int?) {
+        guard self.idleCountdownSeconds != seconds else { return }
+        self.idleCountdownSeconds = seconds
+        DispatchQueue.main.async {
+            self.setNeedsDisplay(self.bounds)
+        }
+    }
+
+    /// 왼쪽 영역에 2층 세로 카운트다운 그리기 (시계 아이콘 = M1 라인, 숫자 = M2 라인).
+    /// - 60초 초과: floor(남은초/60)을 헤더색으로 표시 (분)
+    /// - 60초 이하: 남은 초를 빨간색으로 표시
+    /// 반환: 그린 영역의 너비 (비활성화 상태면 0)
+    private func drawIdleCountdownSection() -> CGFloat {
+        guard let remaining = idleCountdownSeconds else { return 0 }
+
+        let isSecondsMode = remaining <= 60
+        let displayValue = isSecondsMode ? remaining : remaining / 60
+        let displayStr = String(displayValue)
+        let color: NSColor = (remaining <= 10) ? .systemRed : .headerTextColor
+
+        let micFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: micFont,
+            .foregroundColor: color
+        ]
+        let textSize = displayStr.size(withAttributes: textAttrs)
+
+        let capHeight = micFont.capHeight
+        var iconImage: NSImage?
+        var iconSize = NSSize(width: 0, height: 0)
+        let config = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        if let symbol = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) {
+            let tinted = symbol.copy() as! NSImage
+            tinted.isTemplate = true
+            let s = tinted.size
+            tinted.lockFocus()
+            color.set()
+            NSRect(x: 0, y: 0, width: s.width, height: s.height).fill(using: .sourceAtop)
+            tinted.unlockFocus()
+            iconImage = tinted
+            iconSize = s
+        }
+
+        let colWidth = max(iconSize.width, textSize.width)
+        let baseX: CGFloat = 4
+
+        let lineHeight: CGFloat = 11
+        let totalContentHeight = lineHeight * 2 + 1
+        let startY = (bounds.height - totalContentHeight) / 2 + totalContentHeight - lineHeight
+
+        if let icon = iconImage {
+            let iconX = baseX + (colWidth - iconSize.width) / 2
+            let referenceHeight = "M1".size(withAttributes: [.font: micFont]).height
+            let visualCenter = startY + (referenceHeight + capHeight) / 4
+            let iconY = visualCenter - iconSize.height / 2
+            icon.draw(at: NSPoint(x: iconX, y: iconY), from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        let textX = baseX + (colWidth - textSize.width) / 2
+        let textY = startY - lineHeight
+        displayStr.draw(at: NSPoint(x: textX, y: textY), withAttributes: textAttrs)
+
+        return colWidth + 6
+    }
+
     // 배터리 시간 포맷팅
     private func formatBatteryTime(_ minutes: Int) -> String {
         if minutes <= 0 {

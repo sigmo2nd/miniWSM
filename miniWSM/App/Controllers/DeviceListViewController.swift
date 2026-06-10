@@ -13,6 +13,7 @@ class DeviceListViewController: NSViewController, NSTableViewDataSource, NSTable
     private var addButton: NSButton!
     private var removeButton: NSButton!
     private var scanButton: NSButton!
+    private var mappingButton: NSButton!
     private var devices: [DeviceInfo] = []
     
     override func loadView() {
@@ -89,15 +90,14 @@ class DeviceListViewController: NSViewController, NSTableViewDataSource, NSTable
         removeButton.target = self
         removeButton.action = #selector(removeDevice)
         view.addSubview(removeButton)
-        
-        // 테스트 메뉴 표시 토글 버튼 추가
-        let toggleTestMenuButton = NSButton(frame: NSRect(x: 350, y: 20, width: 140, height: 24))
-        toggleTestMenuButton.title = "테스트 메뉴 표시"
-        toggleTestMenuButton.bezelStyle = .rounded
-        toggleTestMenuButton.target = self
-        toggleTestMenuButton.action = #selector(toggleTestMenu)
-        view.addSubview(toggleTestMenuButton)
-        
+
+        mappingButton = NSButton(frame: NSRect(x: 350, y: 20, width: 100, height: 24))
+        mappingButton.title = "매핑 설정"
+        mappingButton.bezelStyle = .rounded
+        mappingButton.target = self
+        mappingButton.action = #selector(showMappingDialog)
+        view.addSubview(mappingButton)
+
         let doneButton = NSButton(frame: NSRect(x: view.frame.width - 120, y: 20, width: 100, height: 24))
         doneButton.title = "완료"
         doneButton.bezelStyle = .rounded
@@ -139,23 +139,6 @@ class DeviceListViewController: NSViewController, NSTableViewDataSource, NSTable
     
     @objc func refreshDeviceList() {
         loadDevices()
-    }
-    
-    // 테스트 메뉴 토글 메소드
-    @objc func toggleTestMenu() {
-        // UserDefaults에 테스트 메뉴 표시 상태 저장
-        let currentState = UserDefaults.standard.bool(forKey: "showTestMenu")
-        let newState = !currentState
-        UserDefaults.standard.set(newState, forKey: "showTestMenu")
-        
-        // 테스트 메뉴 토글 알림 게시
-        NotificationCenter.default.post(name: NSNotification.Name("TestMenuToggled"), object: nil, userInfo: ["showTestMenu": newState])
-        
-        // 알림 표시
-        let alert = NSAlert()
-        alert.messageText = "테스트 메뉴 " + (newState ? "표시" : "숨김")
-        alert.informativeText = "상태 표시줄 메뉴에서 테스트 메뉴가 " + (newState ? "표시됩니다." : "숨겨집니다.")
-        alert.runModal()
     }
     
     @objc func addDevice() {
@@ -266,6 +249,179 @@ class DeviceListViewController: NSViewController, NSTableViewDataSource, NSTable
         }
     }
     
+    // MARK: - 채널-시리얼 매핑 다이얼로그
+
+    @objc func showMappingDialog() {
+        let selectedRow = tableView.selectedRow
+        guard selectedRow >= 0, selectedRow < devices.count else {
+            let alert = NSAlert()
+            alert.messageText = "오류"
+            alert.informativeText = "매핑을 설정할 수신기를 선택해주세요."
+            alert.runModal()
+            return
+        }
+
+        let device = devices[selectedRow]
+        guard device.deviceType == .receiver else {
+            let alert = NSAlert()
+            alert.messageText = "오류"
+            alert.informativeText = "매핑 설정은 수신기에만 가능합니다."
+            alert.runModal()
+            return
+        }
+
+        // 현재 매핑 가져오기
+        let currentMappings = DeviceManager.shared.getChannelMappings(receiverIP: device.ipAddress)
+        let detectedSerials = DeviceManager.shared.detectedSerials
+
+        // 다이얼로그 구성
+        let alert = NSAlert()
+        alert.messageText = "채널-마이크 매핑 설정"
+        alert.informativeText = "수신기: \(device.displayName) (\(device.ipAddress))"
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 350, height: 120))
+
+        // 채널 1 드롭다운
+        let ch1Label = NSTextField(labelWithString: "채널 1:")
+        ch1Label.frame = NSRect(x: 0, y: 90, width: 60, height: 24)
+        container.addSubview(ch1Label)
+
+        let ch1Popup = NSPopUpButton(frame: NSRect(x: 70, y: 88, width: 270, height: 26))
+        configureMappingPopup(ch1Popup, currentSerial: currentMappings[1], detectedSerials: detectedSerials, allMappings: currentMappings, excludeChannel: 2)
+        container.addSubview(ch1Popup)
+
+        // 채널 2 드롭다운
+        let ch2Label = NSTextField(labelWithString: "채널 2:")
+        ch2Label.frame = NSRect(x: 0, y: 55, width: 60, height: 24)
+        container.addSubview(ch2Label)
+
+        let ch2Popup = NSPopUpButton(frame: NSRect(x: 70, y: 53, width: 270, height: 26))
+        configureMappingPopup(ch2Popup, currentSerial: currentMappings[2], detectedSerials: detectedSerials, allMappings: currentMappings, excludeChannel: 1)
+        container.addSubview(ch2Popup)
+
+        // 안내 텍스트
+        let hintLabel = NSTextField(labelWithString: "* 마이크를 충전기에 꽂으면 자동 감지됩니다")
+        hintLabel.frame = NSRect(x: 0, y: 15, width: 350, height: 18)
+        hintLabel.font = NSFont.systemFont(ofSize: 11)
+        hintLabel.textColor = .secondaryLabelColor
+        container.addSubview(hintLabel)
+
+        alert.accessoryView = container
+        alert.addButton(withTitle: "저장")
+        alert.addButton(withTitle: "새로고침")
+        alert.addButton(withTitle: "취소")
+
+        let response = alert.runModal()
+
+        if response == .alertFirstButtonReturn {
+            // 저장
+            saveMappingFromPopups(receiverIP: device.ipAddress, ch1Popup: ch1Popup, ch2Popup: ch2Popup, detectedSerials: detectedSerials)
+        } else if response == .alertSecondButtonReturn {
+            // 새로고침: 충전기에서 시리얼 재조회 후 다이얼로그 다시 표시
+            refreshDetectedSerials { [weak self] in
+                DispatchQueue.main.async {
+                    self?.showMappingDialog()
+                }
+            }
+        }
+        // 취소는 아무것도 안함
+    }
+
+    private func configureMappingPopup(_ popup: NSPopUpButton, currentSerial: String?, detectedSerials: [String: String], allMappings: [Int: String], excludeChannel: Int) {
+        popup.removeAllItems()
+        popup.addItem(withTitle: "미설정")
+
+        // 감지된 시리얼 목록 추가
+        for (serial, deviceType) in detectedSerials.sorted(by: { $0.key < $1.key }) {
+            var title = "\(serial) (\(deviceType))"
+
+            // 다른 채널에 이미 매핑된 시리얼인지 확인
+            if let mappedSerial = allMappings[excludeChannel], mappedSerial == serial {
+                title += " (사용 중)"
+            }
+
+            popup.addItem(withTitle: title)
+        }
+
+        // 현재 매핑된 시리얼이 있으면 선택
+        if let currentSerial = currentSerial {
+            for i in 0..<popup.numberOfItems {
+                if popup.item(at: i)?.title.hasPrefix(currentSerial) == true {
+                    popup.selectItem(at: i)
+                    break
+                }
+            }
+
+            // 감지 목록에 없는 시리얼이 매핑되어 있으면 직접 추가
+            if popup.indexOfSelectedItem == 0 && !currentSerial.isEmpty {
+                let title = "\(currentSerial) (저장됨)"
+                popup.addItem(withTitle: title)
+                popup.selectItem(withTitle: title)
+            }
+        }
+    }
+
+    private func saveMappingFromPopups(receiverIP: String, ch1Popup: NSPopUpButton, ch2Popup: NSPopUpButton, detectedSerials: [String: String]) {
+        // 채널 1 매핑
+        let ch1Index = ch1Popup.indexOfSelectedItem
+        if ch1Index == 0 {
+            DeviceManager.shared.removeChannelSerialMapping(receiverIP: receiverIP, channel: 1)
+        } else {
+            // 선택된 타이틀에서 시리얼 추출 (첫 번째 공백 전까지가 시리얼)
+            if let serial = extractSerial(from: ch1Popup.titleOfSelectedItem) {
+                DeviceManager.shared.setChannelSerialMapping(receiverIP: receiverIP, channel: 1, serial: serial)
+            }
+        }
+
+        // 채널 2 매핑
+        let ch2Index = ch2Popup.indexOfSelectedItem
+        if ch2Index == 0 {
+            DeviceManager.shared.removeChannelSerialMapping(receiverIP: receiverIP, channel: 2)
+        } else {
+            if let serial = extractSerial(from: ch2Popup.titleOfSelectedItem) {
+                DeviceManager.shared.setChannelSerialMapping(receiverIP: receiverIP, channel: 2, serial: serial)
+            }
+        }
+
+        // 설정 변경 알림
+        NotificationCenter.default.post(name: NSNotification.Name("SettingsChanged"), object: nil)
+    }
+
+    private func extractSerial(from title: String?) -> String? {
+        guard let title = title else { return nil }
+        // "5234003206 (EW-DX SKM)" 또는 "5234003206 (저장됨)" 형태에서 시리얼 추출
+        let parts = title.components(separatedBy: " ")
+        guard let serial = parts.first, !serial.isEmpty, serial != "미설정" else { return nil }
+        return serial
+    }
+
+    private func refreshDetectedSerials(completion: @escaping () -> Void) {
+        // 충전기 클라이언트들에서 bay serial 재조회
+        let chargers = DeviceManager.shared.getDevicesByType(.charger)
+        guard !chargers.isEmpty else {
+            completion()
+            return
+        }
+
+        DeviceManager.shared.clearDetectedSerials()
+
+        let group = DispatchGroup()
+        for charger in chargers {
+            group.enter()
+            let client = DeviceClient(deviceInfo: charger)
+            client.connect()
+            client.queryBayStatus { bays in
+                DeviceManager.shared.updateDetectedSerials(bays: bays)
+                client.disconnect()
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) {
+            completion()
+        }
+    }
+
     @objc func doneButtonClicked() {
         self.view.window?.close()
     }
