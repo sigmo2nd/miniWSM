@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 /// Enhanced logging system for SSC protocol communication
 class SSCLogger {
@@ -22,6 +23,52 @@ class SSCLogger {
         case info = "ℹ️"
         case debug = "🔍"
         case cycle = "🔄"
+
+        /// os_log category 이름 (이모지 rawValue는 predicate로 못 거른다)
+        var name: String {
+            switch self {
+            case .network: return "network"
+            case .device:  return "device"
+            case .battery: return "battery"
+            case .audio:   return "audio"
+            case .error:   return "error"
+            case .warning: return "warning"
+            case .success: return "success"
+            case .info:    return "info"
+            case .debug:   return "debug"
+            case .cycle:   return "cycle"
+            }
+        }
+    }
+
+    // MARK: - os_log 싱크
+    //
+    // print()만으로는 .app으로 실행했을 때 stdout이 /dev/null로 가서 진단이 전부 사라진다.
+    // (실제로 디스플레이 슬립 회귀를 쫓을 때 `log show --predicate 'process == "miniWSM"'`가
+    //  텅 비어 있어서 조사가 크게 지연됐다.) 통합 로그에는 항상 남긴다.
+    //
+    //   log show --last 1h --predicate 'subsystem == "com.lucidtool.miniWSM"' --info --debug
+
+    private static let osLogSubsystem = "com.lucidtool.miniWSM"
+
+    private static let osLoggers: [String: os.Logger] = {
+        var loggers: [String: os.Logger] = [:]
+        let all: [Category] = [.network, .device, .battery, .audio, .error,
+                               .warning, .success, .info, .debug, .cycle]
+        for category in all {
+            loggers[category.name] = os.Logger(subsystem: osLogSubsystem, category: category.name)
+        }
+        return loggers
+    }()
+
+    private static func emitToOSLog(_ message: String, category: Category, level: Level) {
+        guard let logger = osLoggers[category.name] else { return }
+        switch level {
+        case .error:            logger.error("\(message, privacy: .public)")
+        case .warning:          logger.warning("\(message, privacy: .public)")
+        case .info:             logger.info("\(message, privacy: .public)")
+        case .debug, .verbose:  logger.debug("\(message, privacy: .public)")
+        }
     }
     
     // Log levels
@@ -80,8 +127,12 @@ class SSCLogger {
     
     /// Log a message with a category and level
     static func log(_ message: String, category: Category = .info, level: Level = .info) {
+        // shouldLog 게이트보다 앞에서 내보낸다. 콘솔 verbosity(logLevel)와 무관하게
+        // 통합 로그에는 항상 남아야 사후 진단이 가능하다. os_log 자체가 레벨 필터링을 한다.
+        emitToOSLog(message, category: category, level: level)
+
         guard level.shouldLog else { return }
-        
+
         logQueue.async(flags: .barrier) {
             // 진행중인 점 애니메이션이 있으면 줄 바꿈
             if isProgressLine {
