@@ -256,6 +256,14 @@ class StatusBarController {
         uadSettingsItem.target = self
         settingsMenu.addItem(uadSettingsItem)
 
+        let uadInsertsItem = NSMenuItem(
+            title: "인서트 8칸…",
+            action: #selector(openUADInserts),
+            keyEquivalent: ""
+        )
+        uadInsertsItem.target = self
+        settingsMenu.addItem(uadInsertsItem)
+
         settingsMenu.addItem(NSMenuItem.separator())
 
         let helpItem = NSMenuItem(
@@ -568,6 +576,18 @@ class StatusBarController {
             NSApp.activate(ignoringOtherApps: true)
         }
         let wc = UADSettingsWindowController.shared()
+        wc.showWindow(nil)
+        wc.window?.makeKeyAndOrderFront(nil)
+        wc.window?.orderFrontRegardless()
+    }
+
+    @objc func openUADInserts() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        let wc = UADInsertsWindowController.shared()
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
         wc.window?.orderFrontRegardless()
