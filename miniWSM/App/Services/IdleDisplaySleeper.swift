@@ -229,10 +229,10 @@ class IdleDisplaySleeper: ObservableObject {
         isFiringSleep = true
         releaseAssertion()
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = Self.runPmsetDisplaySleepNow()
 
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isFiringSleep = false
 

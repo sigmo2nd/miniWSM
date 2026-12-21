@@ -468,8 +468,8 @@ class DeviceScanner {
             let operation = ScanOperation(ip: ip)
             
             // 타임아웃 설정 - 메인 스레드에서만 Timer 생성
-            DispatchQueue.main.async {
-                Timer.scheduledTimer(withTimeInterval: NetworkConstants.scanTimeout, repeats: false) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                Timer.scheduledTimer(withTimeInterval: NetworkConstants.scanTimeout, repeats: false) { _ in
                     guard let self = self else { return }
                     
                     if !operation.isCompleted {

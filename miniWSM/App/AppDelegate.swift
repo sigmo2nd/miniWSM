@@ -57,6 +57,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             IdleDisplaySleeper.shared.start()
         }
 
+        // Tempo bridge — 활성화 상태면 즉시 시작. MIDI listen은 UAD 연결과 무관하고,
+        // 소스가 나중에 등장(Cubase 나중 실행)해도 브릿지가 자동 재연결한다.
+        UADTempoBridge.shared.startIfEnabled()
+
         // UAD Console TCP 자동 연결 + input 디스커버리 + 채널 모니터링
         UADConsoleClient.shared.connect()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
@@ -68,10 +72,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 UADChannelMuter.shared.startMonitoring()
                 // 3) 모니터 mute 상태 추적 시작 (자동 피드백방지 트리거)
                 UADMonitorWatcher.shared.start()
-                // 4) Tempo bridge — 활성화 상태일 때만
-                if UADTempoBridge.shared.isEnabled {
-                    UADTempoBridge.shared.start()
-                }
             }
         }
         

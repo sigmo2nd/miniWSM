@@ -24,14 +24,16 @@ class UADTempoBridge: ObservableObject {
 
     // MARK: - 설정 (UserDefaults)
 
-    private let enabledKey = "tempoBridgeEnabled"
+    private static let enabledKey = "tempoBridgeEnabled"
     private let sourceKey = "tempoBridgeSourceName"
 
-    var isEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: enabledKey) }
-        set {
-            UserDefaults.standard.set(newValue, forKey: enabledKey)
-            newValue ? start() : stop()
+    /// 저장형 @Published — 메뉴 row(@ObservedObject)가 토글 즉시 체크 표시를 갱신하도록.
+    /// (계산 프로퍼티였을 땐 켤 때 아무 published 변화가 없어 체크가 안 그려졌다)
+    @Published var isEnabled: Bool = UserDefaults.standard.bool(forKey: UADTempoBridge.enabledKey) {
+        didSet {
+            guard oldValue != isEnabled else { return }
+            UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey)
+            isEnabled ? start() : stop()
         }
     }
 
@@ -75,6 +77,10 @@ class UADTempoBridge: ObservableObject {
     private var inputPort = MIDIPortRef()
     private var connectedSources: [MIDIEndpointRef] = []
 
+    /// 측정 상태(lastClockTime/intervalBuffer/lastSent*) 보호 — MIDI 수신 스레드와
+    /// 메인 스레드(start/stop/재연결 시 초기화)가 동시에 만진다.
+    private let measureLock = NSLock()
+
     /// 마지막 clock pulse의 mach absolute time (호스트 타임)
     private var lastClockTime: UInt64 = 0
     /// 최근 N개 pulse 간격(초) — 평활화용. 96 = 1 whole note (4/4 한 마디 분량).
@@ -90,15 +96,29 @@ class UADTempoBridge: ObservableObject {
     /// "수신 중" 표시 timeout — 마지막 clock 후 N초 지나면 false
     private var receivingTimeoutWork: DispatchWorkItem?
 
+    /// MIDI 셋업 변경 알림 debounce (한 번 바뀔 때 여러 번 날아옴)
+    private var setupChangeWork: DispatchWorkItem?
+
     private init() {}
 
     // MARK: - 라이프사이클
 
+    /// 앱 기동 시 호출 — 저장된 활성 상태면 시작.
+    func startIfEnabled() {
+        if isEnabled { start() }
+    }
+
     func start() {
         guard client == 0 else { return }
-        let status = MIDIClientCreate("miniWSM Tempo Bridge" as CFString, nil, nil, &client)
+        // CreateWithBlock: 소스가 나중에 등장(Cubase/IAC를 miniWSM 뒤에 켜는 경우)해도
+        // msgSetupChanged 를 받아 재연결한다. nil notify proc이면 영영 못 붙는다.
+        let status = MIDIClientCreateWithBlock("miniWSM Tempo Bridge" as CFString, &client) { [weak self] notification in
+            guard notification.pointee.messageID == .msgSetupChanged else { return }
+            DispatchQueue.main.async { self?.scheduleReconnect() }
+        }
         guard status == noErr else {
             SSCLogger.log("MIDI Client 생성 실패 (status=\(status))", category: .error)
+            client = 0
             return
         }
 
@@ -110,14 +130,21 @@ class UADTempoBridge: ObservableObject {
         )
         guard portStatus == noErr else {
             SSCLogger.log("MIDI Input Port 생성 실패 (status=\(portStatus))", category: .error)
+            // 여기서 client를 남기면 이후 start()가 guard에 걸려 영영 못 켜진다
+            MIDIClientDispose(client)
+            client = 0
+            inputPort = 0
             return
         }
 
+        resetMeasurementState()
         connectSources()
         SSCLogger.log("UAD Tempo Bridge 시작 — \(connectedSources.count)개 MIDI 소스 연결", category: .success)
     }
 
     func stop() {
+        setupChangeWork?.cancel()
+        setupChangeWork = nil
         for src in connectedSources {
             MIDIPortDisconnectSource(inputPort, src)
         }
@@ -130,6 +157,8 @@ class UADTempoBridge: ObservableObject {
             MIDIClientDispose(client)
             client = 0
         }
+        // 재활성화 시 같은 BPM이면 throttle에 걸려 UAD로 아무것도 안 나가는 문제 방지
+        resetMeasurementState()
         DispatchQueue.main.async {
             self.isReceivingClock = false
             self.currentBPM = 0
@@ -158,8 +187,40 @@ class UADTempoBridge: ObservableObject {
             }
         }
         if let wanted = wanted, connectedSources.isEmpty {
-            SSCLogger.log("선택한 MIDI 소스 '\(wanted)'를 찾지 못함 — 클럭 수신 불가", category: .error)
+            SSCLogger.log("선택한 MIDI 소스 '\(wanted)' 아직 없음 — 등장하면 자동 연결", category: .warning)
         }
+    }
+
+    /// MIDI 셋업이 바뀌었을 때(소스 등장/소멸) 연결 재구성. 0.5초 debounce.
+    private func scheduleReconnect() {
+        setupChangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.reconnectSources() }
+        setupChangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func reconnectSources() {
+        guard client != 0, inputPort != 0 else { return }
+        let before = connectedSources
+        for src in connectedSources {
+            MIDIPortDisconnectSource(inputPort, src)
+        }
+        connectedSources.removeAll()
+        connectSources()
+        guard connectedSources != before else { return }
+        // 연결 구성이 바뀌면 이전 측정치는 무의미 — 버퍼/throttle 초기화
+        resetMeasurementState()
+        SSCLogger.log("MIDI 셋업 변경 — 소스 재연결 (\(connectedSources.count)개)", category: .info)
+    }
+
+    /// 측정 버퍼 + 송신 throttle 상태 초기화
+    private func resetMeasurementState() {
+        measureLock.lock()
+        lastClockTime = 0
+        intervalBuffer.removeAll()
+        lastSentBPM = 0
+        lastSentAt = 0
+        measureLock.unlock()
     }
 
     // MARK: - MIDI 수신
@@ -198,8 +259,11 @@ class UADTempoBridge: ObservableObject {
     }
 
     private func handleClockPulse(timestamp: UInt64) {
+        measureLock.lock()
+
         if lastClockTime == 0 {
             lastClockTime = timestamp
+            measureLock.unlock()
             return
         }
         let deltaHost = timestamp &- lastClockTime
@@ -207,17 +271,32 @@ class UADTempoBridge: ObservableObject {
 
         let intervalSec = hostTimeToSeconds(deltaHost)
         // 비정상 값 필터 (40ms 이상 = <62 BPM, 5ms 미만 = >500 BPM)
-        guard intervalSec > 0.005 && intervalSec < 0.04 else { return }
+        guard intervalSec > 0.005 && intervalSec < 0.04 else {
+            measureLock.unlock()
+            return
+        }
 
         intervalBuffer.append(intervalSec)
         if intervalBuffer.count > bufferSize {
             intervalBuffer.removeFirst()
         }
-        guard intervalBuffer.count >= 4 else { return }
+        guard intervalBuffer.count >= 4 else {
+            measureLock.unlock()
+            return
+        }
 
         let avg = intervalBuffer.reduce(0, +) / Double(intervalBuffer.count)
         let rawBPM = 2.5 / avg   // 60 / (interval * 24)
         let bpm = Self.snap(rawBPM)
+
+        // 송신 여부 판정까지 락 안에서 (lastSent* 도 보호 대상)
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldSend = abs(bpm - lastSentBPM) >= minBPMChange && (now - lastSentAt) >= minSendInterval
+        if shouldSend {
+            lastSentBPM = bpm
+            lastSentAt = now
+        }
+        measureLock.unlock()
 
         DispatchQueue.main.async {
             self.currentBPM = bpm
@@ -227,12 +306,8 @@ class UADTempoBridge: ObservableObject {
             self.scheduleReceivingTimeout()
         }
 
-        // 송신 throttle
-        let now = CFAbsoluteTimeGetCurrent()
-        if abs(bpm - lastSentBPM) >= minBPMChange && (now - lastSentAt) >= minSendInterval {
+        if shouldSend {
             UADConsoleClient.shared.set("/Tempo/value", value: String(format: "%.2f", bpm))
-            lastSentBPM = bpm
-            lastSentAt = now
         }
     }
 
