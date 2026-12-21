@@ -57,6 +57,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             IdleDisplaySleeper.shared.start()
         }
 
+        // OBS 화면 캡처 절전 복귀 자동 복구 (wake 후 "Restart capture" 버튼 — 정상 캡처면 OBS 쪽 no-op)
+        OBSCaptureRecovery.shared.start()
+
         // Tempo bridge — 활성화 상태면 즉시 시작. MIDI listen은 UAD 연결과 무관하고,
         // 소스가 나중에 등장(Cubase 나중 실행)해도 브릿지가 자동 재연결한다.
         UADTempoBridge.shared.startIfEnabled()
@@ -177,6 +180,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 앱 종료 시 정리
         deviceStatusMonitor?.stopMonitoring()
         IdleDisplaySleeper.shared.stop()
+        OBSCaptureRecovery.shared.stop()
         UADConsoleClient.shared.disconnect()
         UADTempoBridge.shared.stop()
         
