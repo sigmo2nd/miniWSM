@@ -59,6 +59,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // OBS 화면 캡처 절전 복귀 자동 복구 (wake 후 "Restart capture" 버튼 — 정상 캡처면 OBS 쪽 no-op)
         OBSCaptureRecovery.shared.start()
+        // Console 플러그인 창 절전 복귀 원위치 + Floating Windows 토글(깨진 GUI 재그리기)
+        ConsolePluginWindowRestorer.shared.start()
+        // wake 후 디스플레이 안정 판정 → .displaysSettledAfterWake (위 두 서비스가 구독)
+        DisplayWakeSettle.shared.start()
 
         // Tempo bridge — 활성화 상태면 즉시 시작. MIDI listen은 UAD 연결과 무관하고,
         // 소스가 나중에 등장(Cubase 나중 실행)해도 브릿지가 자동 재연결한다.
@@ -181,6 +185,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         deviceStatusMonitor?.stopMonitoring()
         IdleDisplaySleeper.shared.stop()
         OBSCaptureRecovery.shared.stop()
+        ConsolePluginWindowRestorer.shared.stop()
+        DisplayWakeSettle.shared.stop()
         UADConsoleClient.shared.disconnect()
         UADTempoBridge.shared.stop()
         

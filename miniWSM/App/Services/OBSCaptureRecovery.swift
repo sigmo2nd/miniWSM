@@ -37,50 +37,35 @@ final class OBSCaptureRecovery {
     private static let obsBundleID = "com.obsproject.obs-studio"
     private static let inputKindPrefix = "screen_capture"
     private static let buttonName = "reactivate_capture"
-    private static let minDelayAfterWake: TimeInterval = 10
-    private static let quietAfterReconfig: TimeInterval = 4
-    private static let maxWait: TimeInterval = 60
     private static let followUpDelay: TimeInterval = 15
-    /// 디스플레이 재구성 콜백이 마지막으로 온 시각 (메인 스레드에서만 읽고 씀)
-    fileprivate static var lastReconfigAt = Date.distantPast
     private static let sessionTimeout: TimeInterval = 8
 
-    private var wakeObserver: NSObjectProtocol?
+    private var settleObserver: NSObjectProtocol?
     private var pending: [DispatchWorkItem] = []
-    private var waitTimer: Timer?
-    private var reconfigRegistered = false
 
     func start() {
-        guard wakeObserver == nil else { return }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification,
+        guard settleObserver == nil else { return }
+        // 안정 판정은 DisplayWakeSettle이 한다 (wake 후 최소 10초 + 재구성 4초 무변화)
+        settleObserver = NotificationCenter.default.addObserver(
+            forName: .displaysSettledAfterWake,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            self?.scheduleRecovery()
-        }
-        if !reconfigRegistered {
-            CGDisplayRegisterReconfigurationCallback(obsRecoveryReconfigCallback, nil)
-            reconfigRegistered = true
+        ) { [weak self] note in
+            self?.runRecovery(sinceWake: note.userInfo?["sinceWake"] as? TimeInterval ?? 0,
+                              stable: note.userInfo?["stable"] as? Bool ?? true)
         }
         SSCLogger.log("OBS 캡처 복구 감시 시작", category: .info, level: .debug)
     }
 
     func stop() {
-        if let o = wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(o)
-            wakeObserver = nil
-        }
-        if reconfigRegistered {
-            CGDisplayRemoveReconfigurationCallback(obsRecoveryReconfigCallback, nil)
-            reconfigRegistered = false
+        if let o = settleObserver {
+            NotificationCenter.default.removeObserver(o)
+            settleObserver = nil
         }
         cancelPending()
     }
 
     private func cancelPending() {
-        waitTimer?.invalidate()
-        waitTimer = nil
         pending.forEach { $0.cancel() }
         pending.removeAll()
     }
@@ -92,28 +77,16 @@ final class OBSCaptureRecovery {
 
     // MARK: - 스케줄
 
-    private func scheduleRecovery() {
+    private func runRecovery(sinceWake: TimeInterval, stable: Bool) {
         cancelPending()
         guard Self.isOBSRunning() else { return }
-        let wakeAt = Date()
-        // 1초마다 안정 조건 확인 → 만족하면 첫 시도 + 후속 1회
-        waitTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let now = Date()
-            let sinceWake = now.timeIntervalSince(wakeAt)
-            let quiet = now.timeIntervalSince(Self.lastReconfigAt)
-            let stable = sinceWake >= Self.minDelayAfterWake && quiet >= Self.quietAfterReconfig
-            guard stable || sinceWake >= Self.maxWait else { return }
-            timer.invalidate()
-            self.waitTimer = nil
-            let label = "wake+\(Int(sinceWake))s" + (stable ? "" : "(안정 대기 초과)")
-            Task { await Self.pressRestart(label: label) }
-            let item = DispatchWorkItem {
-                Task { await Self.pressRestart(label: "wake+\(Int(sinceWake + Self.followUpDelay))s 후속") }
-            }
-            self.pending.append(item)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.followUpDelay, execute: item)
+        let label = "wake+\(Int(sinceWake))s" + (stable ? "" : "(안정 대기 초과)")
+        Task { await Self.pressRestart(label: label) }
+        let item = DispatchWorkItem {
+            Task { await Self.pressRestart(label: "wake+\(Int(sinceWake + Self.followUpDelay))s 후속") }
         }
+        pending.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.followUpDelay, execute: item)
     }
 
     private static func isOBSRunning() -> Bool {
@@ -266,11 +239,4 @@ final class OBSCaptureRecovery {
             return (d["responseData"] as? [String: Any]) ?? [:]
         }
     }
-}
-
-/// CGDisplay 재구성 콜백 (C 함수 포인터라 전역). 시각만 기록한다.
-private func obsRecoveryReconfigCallback(_ display: CGDirectDisplayID,
-                                         _ flags: CGDisplayChangeSummaryFlags,
-                                         _ userInfo: UnsafeMutableRawPointer?) {
-    DispatchQueue.main.async { OBSCaptureRecovery.lastReconfigAt = Date() }
 }
