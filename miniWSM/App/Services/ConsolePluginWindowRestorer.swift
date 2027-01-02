@@ -60,19 +60,32 @@ final class ConsolePluginWindowRestorer {
     // MARK: - 저장 / 복원
 
     private func snapshot() {
-        guard AXIsProcessTrusted(), let app = Self.consoleApp() else { return }
+        // 진단용 로그는 level .warning (디스크에 남음). info/debug는 메모리에만 있어 금방 사라진다.
+        guard AXIsProcessTrusted() else {
+            SSCLogger.log("Console 창 위치 저장 건너뜀: 손쉬운 사용 권한 없음", category: .warning, level: .warning)
+            return
+        }
+        guard let app = Self.consoleApp() else { saved = [:]; return }
         var s: [String: CGPoint] = [:]
         for (title, win) in Self.pluginWindows(app) {
             if let p = Self.position(win) { s[title] = p }
         }
         saved = s
-        if !s.isEmpty {
-            SSCLogger.log("Console 플러그인 창 위치 저장: \(s.count)개", category: .info, level: .debug)
-        }
+        SSCLogger.log("Console 플러그인 창 위치 저장: \(s.count)개 " +
+                      s.map { "\($0.key)@(\(Int($0.value.x)),\(Int($0.value.y)))" }.joined(separator: " / "),
+                      category: .info, level: .warning)
     }
 
     private func restore() {
-        guard !saved.isEmpty, AXIsProcessTrusted(), let app = Self.consoleApp() else { return }
+        guard AXIsProcessTrusted() else {
+            SSCLogger.log("Console 창 복원 건너뜀: 손쉬운 사용 권한 없음", category: .warning, level: .warning)
+            return
+        }
+        guard !saved.isEmpty, let app = Self.consoleApp() else {
+            SSCLogger.log("Console 창 복원 건너뜀: 저장된 위치 없음(\(saved.count)) 또는 Console 미실행",
+                          category: .info, level: .warning)
+            return
+        }
         var moved: [String] = []
         for (title, win) in Self.pluginWindows(app) {
             guard let target = saved[title], let cur = Self.position(win) else { continue }
@@ -83,12 +96,15 @@ final class ConsolePluginWindowRestorer {
                 moved.append(title)
             }
         }
-        guard !moved.isEmpty else { return }
-        SSCLogger.log("Console 플러그인 창 원위치: \(moved.joined(separator: " / "))", category: .info, level: .info)
+        guard !moved.isEmpty else {
+            SSCLogger.log("Console 창 복원: 위치가 바뀐 창 없음(저장 \(saved.count)개)", category: .info, level: .warning)
+            return
+        }
+        SSCLogger.log("Console 플러그인 창 원위치: \(moved.joined(separator: " / "))", category: .info, level: .warning)
         // 옮긴 뒤 깨진 GUI를 다시 그리게 Floating Windows 숨김→표시
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.toggleGap) {
             guard Self.pressFloatingToggle(app) else {
-                SSCLogger.log("Console 'Show/Hide Floating Windows' 메뉴를 찾지 못함", category: .warning, level: .info)
+                SSCLogger.log("Console 'Show/Hide Floating Windows' 메뉴를 찾지 못함", category: .warning, level: .warning)
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.toggleGap) {

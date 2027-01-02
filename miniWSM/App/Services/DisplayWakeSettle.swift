@@ -74,7 +74,7 @@ final class DisplayWakeSettle {
             timer.invalidate()
             self.waitTimer = nil
             SSCLogger.log("디스플레이 안정 판정: wake+\(Int(sinceWake))s" + (stable ? "" : " (대기 초과)"),
-                          category: .info, level: .info)
+                          category: .info, level: .warning)   // warning = 디스크에 남음(info는 금방 사라짐)
             NotificationCenter.default.post(name: .displaysSettledAfterWake, object: nil,
                                             userInfo: ["sinceWake": sinceWake, "stable": stable])
         }

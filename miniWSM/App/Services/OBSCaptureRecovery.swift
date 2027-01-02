@@ -128,7 +128,7 @@ final class OBSCaptureRecovery {
     private static func pressRestart(label: String) async {
         guard isOBSRunning() else { return }
         guard let cfg = readConfig(), let url = URL(string: "ws://127.0.0.1:\(cfg.port)") else {
-            SSCLogger.log("OBS WebSocket 서버가 꺼져 있어 캡처 복구 건너뜀 (\(label))", category: .warning, level: .info)
+            SSCLogger.log("OBS WebSocket 서버가 꺼져 있어 캡처 복구 건너뜀 (\(label))", category: .warning, level: .warning)
             return
         }
 
@@ -179,14 +179,14 @@ final class OBSCaptureRecovery {
                 if let uuid = t["inputUuid"] as? String { reqData["inputUuid"] = uuid } else { reqData["inputName"] = name }
                 do {
                     _ = try await request(task, "PressInputPropertiesButton", reqData)
-                    SSCLogger.log("OBS 캡처 재시작 요청 보냄: \(name) (\(label))", category: .info, level: .info)
+                    SSCLogger.log("OBS 캡처 재시작 요청 보냄: \(name) (\(label))", category: .info, level: .warning)
                 } catch {
                     // 버튼이 비활성(= 캡처 정상)이라 거절되는 경우도 여기로 온다
                     SSCLogger.log("OBS 캡처 재시작 요청 거절/무시: \(name) (\(label)) — \(error)", category: .info, level: .debug)
                 }
             }
         } catch {
-            SSCLogger.log("OBS 캡처 복구 실패 (\(label)): \(error)", category: .warning, level: .info)
+            SSCLogger.log("OBS 캡처 복구 실패 (\(label)): \(error)", category: .warning, level: .warning)
         }
     }
 
